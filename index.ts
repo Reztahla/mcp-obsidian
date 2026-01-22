@@ -123,11 +123,40 @@ async function validatePath(requestedPath: string): Promise<string> {
 
 // Schema definitions
 const ReadNotesArgsSchema = z.object({
-  paths: z.array(z.string()),
+  paths: z.array(z.string()).describe("Array of note paths relative to vault root"),
 })
 
 const SearchNotesArgsSchema = z.object({
-  query: z.string(),
+  query: z.string().describe("Search query (case-insensitive, supports regex)"),
+})
+
+const SearchContentArgsSchema = z.object({
+  query: z.string().describe("Text or regex pattern to search for within note contents"),
+  caseSensitive: z.boolean().optional().default(false).describe("Whether the search should be case-sensitive"),
+})
+
+const CreateNoteArgsSchema = z.object({
+  path: z.string().describe("Path for the new note (relative to vault root, should end with .md)"),
+  content: z.string().describe("Content of the new note"),
+})
+
+const UpdateNoteArgsSchema = z.object({
+  path: z.string().describe("Path to the note to update (relative to vault root)"),
+  content: z.string().describe("New content for the note (replaces existing content)"),
+})
+
+const DeleteNoteArgsSchema = z.object({
+  path: z.string().describe("Path to the note to delete (relative to vault root)"),
+})
+
+const AppendNoteArgsSchema = z.object({
+  path: z.string().describe("Path to the note (relative to vault root)"),
+  content: z.string().describe("Content to append to the note"),
+})
+
+const ListNotesArgsSchema = z.object({
+  directory: z.string().optional().default("").describe("Directory to list notes from (relative to vault root, empty for root)"),
+  recursive: z.boolean().optional().default(true).describe("Whether to list notes recursively"),
 })
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -192,6 +221,110 @@ async function searchNotes(query: string): Promise<string[]> {
   return results
 }
 
+/**
+ * Search for content within notes.
+ * @param query - The query to search for in note contents.
+ * @param caseSensitive - Whether the search should be case-sensitive.
+ * @returns An array of objects with path and matching lines.
+ */
+async function searchContent(
+  query: string,
+  caseSensitive: boolean = false
+): Promise<Array<{ path: string; matches: string[] }>> {
+  const results: Array<{ path: string; matches: string[] }> = []
+
+  async function search(basePath: string, currentPath: string) {
+    const entries = await fs.readdir(currentPath, { withFileTypes: true })
+
+    for (const entry of entries) {
+      const fullPath = path.join(currentPath, entry.name)
+
+      try {
+        await validatePath(fullPath)
+
+        if (entry.name.endsWith(".md")) {
+          const content = await fs.readFile(fullPath, "utf-8")
+          const lines = content.split("\n")
+          const matchingLines: string[] = []
+
+          let regex: RegExp
+          try {
+            regex = new RegExp(query, caseSensitive ? "g" : "gi")
+          } catch {
+            // If regex is invalid, fall back to literal string matching
+            const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+            regex = new RegExp(escapedQuery, caseSensitive ? "g" : "gi")
+          }
+
+          lines.forEach((line, index) => {
+            if (regex.test(line)) {
+              matchingLines.push(`${index + 1}: ${line.trim()}`)
+            }
+          })
+
+          if (matchingLines.length > 0) {
+            results.push({
+              path: fullPath.replace(basePath, ""),
+              matches: matchingLines.slice(0, 10), // Limit matches per file
+            })
+          }
+        }
+
+        if (entry.isDirectory()) {
+          await search(basePath, fullPath)
+        }
+      } catch {
+        continue
+      }
+    }
+  }
+
+  await Promise.all(vaultDirectories.map((dir) => search(dir, dir)))
+  return results.slice(0, SEARCH_LIMIT)
+}
+
+/**
+ * List all notes in a directory.
+ * @param directory - The directory to list notes from (relative to vault).
+ * @param recursive - Whether to list recursively.
+ * @returns An array of note paths.
+ */
+async function listNotes(
+  directory: string = "",
+  recursive: boolean = true
+): Promise<string[]> {
+  const results: string[] = []
+
+  async function list(basePath: string, currentPath: string) {
+    const entries = await fs.readdir(currentPath, { withFileTypes: true })
+
+    for (const entry of entries) {
+      const fullPath = path.join(currentPath, entry.name)
+
+      try {
+        await validatePath(fullPath)
+
+        if (entry.name.endsWith(".md")) {
+          results.push(fullPath.replace(basePath, ""))
+        }
+
+        if (entry.isDirectory() && recursive) {
+          await list(basePath, fullPath)
+        }
+      } catch {
+        continue
+      }
+    }
+  }
+
+  const targetDir = directory
+    ? path.join(vaultDirectories[0], directory)
+    : vaultDirectories[0]
+
+  await list(vaultDirectories[0], targetDir)
+  return results
+}
+
 // Tool handlers
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   return {
@@ -219,6 +352,75 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         annotations: {
           title: "Search Notes",
           readOnlyHint: true,
+        },
+      },
+      {
+        name: "search_content",
+        description:
+          "Searches for text within the content of all notes. " +
+          "Returns matching notes with line numbers and matching text snippets. " +
+          "Supports regex patterns and case-sensitive search.",
+        inputSchema: zodToJsonSchema(SearchContentArgsSchema) as ToolInput,
+        annotations: {
+          title: "Search Content",
+          readOnlyHint: true,
+        },
+      },
+      {
+        name: "list_notes",
+        description:
+          "Lists all notes in the vault or a specific directory. " +
+          "Can be recursive or limited to a single directory level.",
+        inputSchema: zodToJsonSchema(ListNotesArgsSchema) as ToolInput,
+        annotations: {
+          title: "List Notes",
+          readOnlyHint: true,
+        },
+      },
+      {
+        name: "create_note",
+        description:
+          "Creates a new note with the specified content. " +
+          "The path should be relative to the vault root and end with .md. " +
+          "Parent directories will be created if they don't exist.",
+        inputSchema: zodToJsonSchema(CreateNoteArgsSchema) as ToolInput,
+        annotations: {
+          title: "Create Note",
+          readOnlyHint: false,
+        },
+      },
+      {
+        name: "update_note",
+        description:
+          "Updates an existing note by replacing its entire content. " +
+          "The path should be relative to the vault root.",
+        inputSchema: zodToJsonSchema(UpdateNoteArgsSchema) as ToolInput,
+        annotations: {
+          title: "Update Note",
+          readOnlyHint: false,
+        },
+      },
+      {
+        name: "append_note",
+        description:
+          "Appends content to an existing note. " +
+          "Useful for adding to daily notes, logs, or journals.",
+        inputSchema: zodToJsonSchema(AppendNoteArgsSchema) as ToolInput,
+        annotations: {
+          title: "Append to Note",
+          readOnlyHint: false,
+        },
+      },
+      {
+        name: "delete_note",
+        description:
+          "Permanently deletes a note from the vault. " +
+          "This action cannot be undone.",
+        inputSchema: zodToJsonSchema(DeleteNoteArgsSchema) as ToolInput,
+        annotations: {
+          title: "Delete Note",
+          readOnlyHint: false,
+          destructiveHint: true,
         },
       },
     ],
@@ -279,6 +481,164 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           ],
         }
       }
+
+      case "search_content": {
+        const parsed = SearchContentArgsSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new Error(`Invalid arguments for search_content: ${parsed.error}`)
+        }
+        const results = await searchContent(
+          parsed.data.query,
+          parsed.data.caseSensitive
+        )
+
+        if (results.length === 0) {
+          return {
+            content: [{ type: "text", text: "No matches found" }],
+          }
+        }
+
+        const formattedResults = results
+          .map(
+            (result) =>
+              `${result.path}:\n${result.matches.map((m) => `  ${m}`).join("\n")}`
+          )
+          .join("\n\n")
+
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                formattedResults +
+                (results.length >= SEARCH_LIMIT
+                  ? `\n\n... Results limited to ${SEARCH_LIMIT} files.`
+                  : ""),
+            },
+          ],
+        }
+      }
+
+      case "list_notes": {
+        const parsed = ListNotesArgsSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new Error(`Invalid arguments for list_notes: ${parsed.error}`)
+        }
+        const results = await listNotes(
+          parsed.data.directory,
+          parsed.data.recursive
+        )
+
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                results.length > 0
+                  ? `Found ${results.length} notes:\n${results.join("\n")}`
+                  : "No notes found",
+            },
+          ],
+        }
+      }
+
+      case "create_note": {
+        const parsed = CreateNoteArgsSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new Error(`Invalid arguments for create_note: ${parsed.error}`)
+        }
+
+        const notePath = parsed.data.path.endsWith(".md")
+          ? parsed.data.path
+          : `${parsed.data.path}.md`
+
+        const fullPath = path.join(vaultDirectories[0], notePath)
+        const validPath = await validatePath(fullPath)
+
+        // Check if file already exists
+        try {
+          await fs.access(validPath)
+          throw new Error(`Note already exists at ${notePath}`)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error
+          }
+        }
+
+        // Create parent directories if they don't exist
+        const parentDir = path.dirname(validPath)
+        await fs.mkdir(parentDir, { recursive: true })
+
+        await fs.writeFile(validPath, parsed.data.content, "utf-8")
+
+        return {
+          content: [{ type: "text", text: `Successfully created note: ${notePath}` }],
+        }
+      }
+
+      case "update_note": {
+        const parsed = UpdateNoteArgsSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new Error(`Invalid arguments for update_note: ${parsed.error}`)
+        }
+
+        const fullPath = path.join(vaultDirectories[0], parsed.data.path)
+        const validPath = await validatePath(fullPath)
+
+        // Verify file exists
+        await fs.access(validPath)
+
+        await fs.writeFile(validPath, parsed.data.content, "utf-8")
+
+        return {
+          content: [
+            { type: "text", text: `Successfully updated note: ${parsed.data.path}` },
+          ],
+        }
+      }
+
+      case "append_note": {
+        const parsed = AppendNoteArgsSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new Error(`Invalid arguments for append_note: ${parsed.error}`)
+        }
+
+        const fullPath = path.join(vaultDirectories[0], parsed.data.path)
+        const validPath = await validatePath(fullPath)
+
+        // Verify file exists
+        await fs.access(validPath)
+
+        await fs.appendFile(validPath, parsed.data.content, "utf-8")
+
+        return {
+          content: [
+            { type: "text", text: `Successfully appended to note: ${parsed.data.path}` },
+          ],
+        }
+      }
+
+      case "delete_note": {
+        const parsed = DeleteNoteArgsSchema.safeParse(args)
+        if (!parsed.success) {
+          throw new Error(`Invalid arguments for delete_note: ${parsed.error}`)
+        }
+
+        const fullPath = path.join(vaultDirectories[0], parsed.data.path)
+        const validPath = await validatePath(fullPath)
+
+        // Verify file exists
+        await fs.access(validPath)
+
+        await fs.unlink(validPath)
+
+        return {
+          content: [
+            { type: "text", text: `Successfully deleted note: ${parsed.data.path}` },
+          ],
+        }
+      }
+
       default:
         throw new Error(`Unknown tool: ${name}`)
     }
